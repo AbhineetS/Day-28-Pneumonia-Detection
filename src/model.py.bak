@@ -1,0 +1,60 @@
+# src/model.py
+"""
+Model builder for Pneumonia detection.
+
+build_model(input_shape, num_classes, backbone='efficientnetb0', base_trainable=False) -> tf.keras.Model
+
+This builder returns a model whose final layer has `num_classes` outputs (softmax).
+That keeps outputs consistent with one-hot labels (categorical) or integer labels
+(if the training script chooses sparse categorical loss).
+"""
+
+from typing import Tuple
+import tensorflow as tf
+
+
+def _build_efficientnetb0(input_shape: Tuple[int, int, int], pretrained: bool = True, base_trainable: bool = False):
+    weights = "imagenet" if pretrained else None
+    base = tf.keras.applications.EfficientNetB0(
+        include_top=False,
+        weights=weights,
+        input_shape=input_shape,
+        pooling=None,
+    )
+    base.trainable = bool(base_trainable)
+    return base
+
+
+def build_model(input_shape=(224, 224, 3), num_classes: int = 2, backbone: str = "efficientnetb0", base_trainable: bool = False):
+    """
+    Build and return a Keras model for image classification (uncompiled).
+
+    Final layer: Dense(num_classes, activation='softmax')
+    This keeps the model consistent when labels are one-hot (shape (batch, num_classes))
+    and when the training script selects categorical_crossentropy.
+    """
+    inp = tf.keras.Input(shape=input_shape, name="input_image")
+
+    backbone = backbone.lower()
+    if backbone == "efficientnetb0":
+        base = _build_efficientnetb0(input_shape=input_shape, pretrained=True, base_trainable=base_trainable)
+    else:
+        raise ValueError(f"Unsupported backbone: {backbone}. Try 'efficientnetb0'.")
+
+    # Call backbone
+    x = base(inp, training=False if not base_trainable else True)
+    x = tf.keras.layers.GlobalAveragePooling2D(name="gap")(x)
+    x = tf.keras.layers.BatchNormalization(name="head_bn")(x)
+    x = tf.keras.layers.Dropout(0.3, name="head_dropout")(x)
+
+    # Final head: ALWAYS produce `num_classes` outputs (softmax).
+    # For binary problems with integer labels, training script will use sparse_categorical_crossentropy.
+    out = tf.keras.layers.Dense(num_classes, activation="softmax", name="pred")(x)
+
+    model = tf.keras.Model(inputs=inp, outputs=out, name=f"{backbone}_classifier")
+    return model
+
+
+if __name__ == "__main__":
+    m = build_model(input_shape=(224, 224, 3), num_classes=2, backbone="efficientnetb0", base_trainable=False)
+    m.summary()

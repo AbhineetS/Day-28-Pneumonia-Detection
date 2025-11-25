@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+Train script for Pneumonia detection (robust loss selection and LR setter).
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Tuple
+
+import tensorflow as tf
+
+# project imports (package-style safe)
+try:
+    from dataloader import get_image_datasets
+except Exception:
+    from .dataloader import get_image_datasets  # type: ignore
+
+try:
+    from model import build_model
+except Exception:
+    from .model import build_model  # type: ignore
+
+try:
+    from utils import save_model_and_history, plot_history
+except Exception:
+    from .utils import save_model_and_history, plot_history  # type: ignore
+
+
+def safe_set_optimizer_lr(optimizer, lr):
+    """
+    Robustly set optimizer.learning_rate to numeric or string float (e.g. "1e-4")
+    or to a schedule/variable where appropriate.
+    """
+    try:
+        if isinstance(lr, str):
+            lr_val = float(lr)
+        else:
+            lr_val = lr
+    except Exception:
+        lr_val = lr
+
+    try:
+        if hasattr(optimizer.learning_rate, "assign"):
+            try:
+                optimizer.learning_rate.assign(lr_val)
+            except Exception:
+                optimizer.learning_rate.assign(float(lr_val))
+        else:
+            try:
+                tf.keras.backend.set_value(optimizer.learning_rate, float(lr_val))
+            except Exception:
+                optimizer.learning_rate = lr_val
+    except Exception as e:
+        print(f"Warning: Exception while setting learning rate: {e}", file=sys.stderr)
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Train Pneumonia detection (transfer learning)")
+    p.add_argument("--data-dir", type=str, required=True, help="Path to dataset root (train/val/test layout)")
+    p.add_argument("--output-dir", type=str, default="./artifacts", help="Directory to save model and plots")
+    p.add_argument("--epochs", type=int, default=10, help="Number of training epochs")
+    p.add_argument("--batch-size", type=int, default=16, help="Batch size")
+    p.add_argument("--img-size", type=int, default=224, help="Image size (square)")
+    p.add_argument("--learning-rate", type=str, default="1e-4", help="Initial learning rate (float or string like 1e-4)")
+    p.add_argument("--backbone", type=str, default="efficientnetb0", help="Backbone model name")
+    p.add_argument("--base-trainable", action="store_true", help="If set, unfreeze base backbone for fine-tuning")
+    p.add_argument("--checkpoint-interval", type=int, default=1, help="Save checkpoint every N epochs")
+    return p.parse_args()
+
+
+def make_callbacks(out_dir: Path, checkpoint_interval: int = 1):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = out_dir / "checkpoint_epoch-{epoch:02d}_valacc-{val_accuracy:.4f}.h5"
+    checkpoint = tf.keras.callbacks.ModelCheckpoint(
+        filepath=str(checkpoint_path),
+        monitor="val_accuracy",
+        save_best_only=True,
+        save_weights_only=False,
+        verbose=1,
+    )
+    early = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=6, restore_best_weights=True, verbose=1)
+    reduce_lr = tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, verbose=1)
+    return [checkpoint, early, reduce_lr]
+
+
+def main():
+    args = parse_args()
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+
+    print("📚 Preparing datasets...")
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Data directory does not exist: {data_dir}")
+
+    # get datasets (expects dataloader.get_image_datasets to return TF datasets)
+    train_ds, val_ds = get_image_datasets(str(data_dir), img_size=args.img_size, batch_size=args.batch_size)
+
+    # infer label format & num_classes
+    num_classes = None
+    labels_one_hot = False
+    try:
+        for images, labels in train_ds.take(1):
+            # if labels are one-hot vectors -> ndim == 2
+            if hasattr(labels, "ndim") and labels.ndim == 2:
+                labels_one_hot = True
+                num_classes = int(labels.shape[-1])
+            else:
+                # integer labels (scalar per sample); try to estimate classes
+                try:
+                    max_label = int(tf.reduce_max(labels).numpy())
+                    num_classes = max_label + 1
+                except Exception:
+                    num_classes = None
+            break
+    except Exception:
+        num_classes = None
+
+    if num_classes is None:
+        num_classes = 2
+
+    print(f"Detected classes: {num_classes} (labels_one_hot={labels_one_hot})")
+    print("🧠 Building model (transfer learning backbone)...")
+    input_shape = (args.img_size, args.img_size, 3)
+    model = build_model(input_shape=input_shape, num_classes=num_classes, backbone=args.backbone, base_trainable=args.base_trainable)
+
+    # choose loss robustly based on how labels appear
+    if labels_one_hot:
+        loss = "categorical_crossentropy"
+    else:
+        # integer labels
+        if num_classes == 2:
+            # integer binary labels -> sparse categorical or binary both ok;
+            # prefer sparse categorical to match model output (num_classes outputs).
+            loss = "sparse_categorical_crossentropy"
+        else:
+            loss = "sparse_categorical_crossentropy"
+
+    print("⚙️ Compiling model...")
+    opt = tf.keras.optimizers.Adam()
+    model.compile(optimizer=opt, loss=loss, metrics=["accuracy", tf.keras.metrics.AUC(name="auc")])
+
+    # set LR
+    print(f"🔧 Setting optimizer learning rate to {args.learning_rate}")
+    safe_set_optimizer_lr(model.optimizer, args.learning_rate)
+
+    callbacks = make_callbacks(out_dir, checkpoint_interval=args.checkpoint_interval)
+
+    print("🚀 Starting training...")
+    history = model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=args.epochs,
+        callbacks=callbacks,
+        verbose=2,
+    )
+
+    print("✅ Training finished — saving artifacts...")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        saved_path = save_model_and_history(model, history, str(out_dir))
+        print(f"Saved model & history to: {saved_path}")
+    except Exception as e:
+        fallback = out_dir / "final_model.h5"
+        model.save(str(fallback))
+        print(f"Warning: utils.save_model_and_history failed: {e}. Saved model to {fallback}")
+
+    # plot
+    try:
+        plot_path = out_dir / "training_history.png"
+        plot_history(history, str(plot_path))
+        print(f"Saved training history plot to {plot_path}")
+    except Exception as e:
+        print(f"Warning: plot_history failed: {e}", file=sys.stderr)
+
+    print("🎉 Done.")
+
+
+if __name__ == "__main__":
+    main()
